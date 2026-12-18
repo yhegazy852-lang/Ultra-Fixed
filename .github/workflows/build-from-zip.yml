@@ -1,4 +1,3 @@
-
 name: Build APK from ZIP
 
 on:
@@ -14,7 +13,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
@@ -26,21 +28,33 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # Do not use android-actions/setup-android here: its setup step
+      # attempts to install the obsolete SDK package named "tools".
+      - name: Locate Android SDK manager
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager was not found under $ANDROID_HOME/cmdline-tools"
+            exit 1
+          fi
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
 
       - name: Accept Android SDK licenses
         shell: bash
-        run: yes | sdkmanager --licenses
+        run: yes | "$SDKMANAGER" --licenses
 
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+        run: "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Extract project ZIP
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' | head -n 1)"
+          ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' -print -quit)"
           if [ -z "$ZIP_FILE" ]; then
             echo "No ZIP file found in repository root."
             exit 1
@@ -50,34 +64,40 @@ jobs:
           unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/android-project"
 
           PROJECT_DIR="$RUNNER_TEMP/android-project"
-
           if [ ! -f "$PROJECT_DIR/settings.gradle.kts" ] && [ ! -f "$PROJECT_DIR/settings.gradle" ]; then
-            FOUND_SETTINGS="$(find "$PROJECT_DIR" -mindepth 2 -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)"
-
-            if [ -z "$FOUND_SETTINGS" ]; then
-              echo "Gradle settings file not found."
-              find "$PROJECT_DIR" -maxdepth 3 -type f | head -80
+            SETTINGS_FILE="$(find "$PROJECT_DIR" -mindepth 2 -maxdepth 5 \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)"
+            if [ -z "$SETTINGS_FILE" ]; then
+              echo "Could not find Gradle settings file in the ZIP."
+              find "$PROJECT_DIR" -maxdepth 4 -type f | head -100
               exit 1
             fi
-
-            PROJECT_DIR="$(dirname "$FOUND_SETTINGS")"
+            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project directory: $PROJECT_DIR"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
 
-      - name: Build APK
+      - name: Create debug signing key if required
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          if grep -q 'debug.keystore' app/build.gradle.kts && [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v               -keystore debug.keystore               -storepass android               -alias androiddebugkey               -keypass android               -dname "CN=Android Debug,O=Android,C=US"               -keyalg RSA -keysize 2048 -validity 10000
+          fi
+
+      - name: Build debug and release APKs
         working-directory: ${{ env.PROJECT_DIR }}
         run: gradle assembleDebug assembleRelease --stacktrace
 
       - name: Upload APK files
         uses: actions/upload-artifact@v4
         with:
-          name: Ultra-Privacy-Browser-APK
+          name: Ultra-Privacy-Browser-APKs
           path: |
             ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
             ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
